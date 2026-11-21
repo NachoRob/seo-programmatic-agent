@@ -11,6 +11,12 @@ schema y enlaces internos), con dos aprobaciones del equipo en el medio. Se usa 
   del redactor; detector de copias entre páginas del mismo patrón.
 - **Producción:** Cloud Run + app de Google Chat, estado en Firestore, registrado en Agent Registry.
 
+## Arquitectura
+
+![Arquitectura en Google Cloud del Agente de SEO Programático](docs/architecture.png)
+
+> Diagrama editable disponible en [`docs/architecture.pptx`](docs/architecture.pptx).
+
 ## Requisitos
 
 - Un proyecto de Google Cloud con Vertex AI, Firestore, Cloud Run, Google Chat API y Sheets API.
