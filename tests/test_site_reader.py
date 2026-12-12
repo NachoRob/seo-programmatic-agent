@@ -1,11 +1,10 @@
 """Lectura del sitio: plataforma, sitemap, páginas, cruce con keywords y uso en el flujo.
 
 Nada sale a internet: `SiteReader` recibe un `httpx.AsyncClient` con
-`MockTransport`. El test `live` explora el sitio de `SEO_AGENT_LIVE_SITE`.
+`MockTransport`. El test `live` lee libreriademo.cl de verdad.
 """
 
 import gzip
-import os
 import json
 
 import httpx
@@ -35,7 +34,7 @@ from tests.test_orchestrator import (  # noqa: F401 - env es fixture
     orchestrator,
 )
 
-BASE = "https://libreria-demo.cl"
+BASE = "https://libreriademo.cl"
 
 
 # ----------------------------------------------------------------- fakes ----
@@ -217,7 +216,7 @@ class TestExtractPage:
 
     def test_main_content_without_chrome(self) -> None:
         """El texto y los H2 salen de <main>; menú y pie quedan fuera."""
-        page = extract_page(COLLECTION_PAGE, f"{BASE}/collections/pediatria", "libreria-demo.cl")
+        page = extract_page(COLLECTION_PAGE, f"{BASE}/collections/pediatria", "libreriademo.cl")
         assert page["title"] == "Libros de Pediatría – Librería Demo"
         assert page["meta_description"] == "Libros de pediatría con despacho a todo Chile."
         assert page["h1"] == ["Colección: Pediatría"]
@@ -228,25 +227,25 @@ class TestExtractPage:
 
     def test_internal_links_keep_menu_and_drop_external(self) -> None:
         """Los enlaces del menú cuentan (muestran la estructura); los externos no."""
-        page = extract_page(COLLECTION_PAGE, f"{BASE}/collections/pediatria", "libreria-demo.cl")
+        page = extract_page(COLLECTION_PAGE, f"{BASE}/collections/pediatria", "libreriademo.cl")
         assert page["enlaces_internos"] == ["/collections/cardiologia", "/products/nelson"]
 
     def test_js_rendered_page_warns(self) -> None:
         """Casi sin texto y con scripts: avisa que el contenido viene por JavaScript."""
         html = "<html><body><div id='app'></div>" + "<script>x()</script>" * 3 + "</body></html>"
-        page = extract_page(html, f"{BASE}/", "libreria-demo.cl")
+        page = extract_page(html, f"{BASE}/", "libreriademo.cl")
         assert page["texto"] == ""
         assert len(page["avisos"]) == 1
 
     def test_long_text_is_trimmed(self) -> None:
         """El texto se recorta y se marca como recortado."""
-        page = extract_page("<p>" + "palabra " * 2000 + "</p>", f"{BASE}/", "libreria-demo.cl")
+        page = extract_page("<p>" + "palabra " * 2000 + "</p>", f"{BASE}/", "libreriademo.cl")
         assert len(page["texto"]) == 3000
         assert page["texto_recortado"] is True
 
     def test_broken_html_does_not_raise(self) -> None:
         """HTML mal cerrado devuelve lo que se alcanzó a leer."""
-        page = extract_page("<html><title>Hola</title><main><p>texto <b>sin cerrar", f"{BASE}/", "libreria-demo.cl")
+        page = extract_page("<html><title>Hola</title><main><p>texto <b>sin cerrar", f"{BASE}/", "libreriademo.cl")
         assert page["title"] == "Hola"
         assert "texto" in page["texto"]
 
@@ -257,17 +256,17 @@ class TestSameSite:
     @pytest.mark.parametrize(
         ("url", "expected"),
         [
-            ("https://libreria-demo.cl/x", True),
-            ("https://www.libreria-demo.cl/x", True),
-            ("https://blog.libreria-demo.cl/x", True),
-            ("https://libreria-demo.cl.evil.com/x", False),
-            ("https://otrolibreria-demo.cl/x", False),
+            ("https://libreriademo.cl/x", True),
+            ("https://www.libreriademo.cl/x", True),
+            ("https://blog.libreriademo.cl/x", True),
+            ("https://libreriademo.cl.evil.com/x", False),
+            ("https://otrolibreriademo.cl/x", False),
             ("/relativa", False),
         ],
     )
     def test_same_site(self, url: str, expected: bool) -> None:
         """Dominio, www y subdominios sí; dominios parecidos no."""
-        assert same_site(url, "libreria-demo.cl") is expected
+        assert same_site(url, "libreriademo.cl") is expected
 
 
 # ------------------------------------------------- keyword vs. existente ----
@@ -282,7 +281,7 @@ PAGES = [
 
 
 class TestMatchExistingPages:
-    """Casos detectados en producción con una tienda Shopify."""
+    """Casos reales de una tienda Shopify."""
 
     def test_pattern_keywords_match_their_collection(self) -> None:
         """La parte fija del patrón ("libro") no cuenta: pediatría coincide con la colección."""
@@ -381,7 +380,7 @@ class TestSiteReaderExplore:
 
     async def test_shopify_inventory(self) -> None:
         """Plataforma, sitemap con índice y gzip, colecciones y secciones."""
-        inv = await mock_site(shopify_routes()).explore("libreria-demo.cl")
+        inv = await mock_site(shopify_routes()).explore("libreriademo.cl")
         assert inv["base_url"] == BASE
         assert inv["plataforma"] == "shopify"
         assert inv["reglas_url"]["subcarpetas_libres"] is False
@@ -435,7 +434,7 @@ class TestSiteReaderExplore:
             return None
 
         reader = SiteReader(client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), sleep=no_sleep)
-        inv = await reader.explore("libreria-demo.cl")
+        inv = await reader.explore("libreriademo.cl")
         assert inv["plataforma"] == "shopify"
         assert calls.count(f"{BASE}/") == 2
 
@@ -443,7 +442,7 @@ class TestSiteReaderExplore:
         """Si /collections.json no responde, las colecciones salen del sitemap."""
         routes = shopify_routes()
         del routes[f"{BASE}/collections.json?limit=250&page=1"]
-        inv = await mock_site(routes).explore("libreria-demo.cl")
+        inv = await mock_site(routes).explore("libreriademo.cl")
         assert [c["url"] for c in inv["colecciones"]] == [f"{BASE}/collections/pediatria",
                                                          f"{BASE}/collections/cardiologia"]
 
@@ -453,26 +452,26 @@ class TestSiteReaderReadPage:
 
     async def test_reads_path(self) -> None:
         """Una ruta se completa con el dominio."""
-        page = await mock_site(shopify_routes()).read_page("/collections/pediatria", "libreria-demo.cl")
+        page = await mock_site(shopify_routes()).read_page("/collections/pediatria", "libreriademo.cl")
         assert page["estado_http"] == 200
         assert page["h1"] == ["Colección: Pediatría"]
 
     async def test_rejects_other_domains(self) -> None:
         """No navega fuera del sitio del cliente."""
         with pytest.raises(ValueError, match="Solo leo"):
-            await mock_site(shopify_routes()).read_page("https://otro-sitio.cl/", "libreria-demo.cl")
+            await mock_site(shopify_routes()).read_page("https://otro-sitio.cl/", "libreriademo.cl")
 
     async def test_respects_robots(self) -> None:
         """Una ruta prohibida por robots.txt no se lee."""
         with pytest.raises(ValueError, match="robots"):
-            await mock_site(shopify_routes()).read_page("/checkout", "libreria-demo.cl")
+            await mock_site(shopify_routes()).read_page("/checkout", "libreriademo.cl")
 
     async def test_robots_is_cached(self) -> None:
         """robots.txt se pide una sola vez por sitio."""
         calls: list[str] = []
         reader = mock_site(shopify_routes(), calls)
-        await reader.read_page("/collections/pediatria", "libreria-demo.cl")
-        await reader.read_page("/collections/pediatria", "libreria-demo.cl")
+        await reader.read_page("/collections/pediatria", "libreriademo.cl")
+        await reader.read_page("/collections/pediatria", "libreriademo.cl")
         assert calls.count(f"{BASE}/robots.txt") == 1
 
 
@@ -572,13 +571,10 @@ async def test_chat_read_page_outside_domain(tmp_path):
 
 @pytest.mark.live
 async def test_live_site():
-    """Explora un sitio real definido en SEO_AGENT_LIVE_SITE (p.ej. una tienda Shopify)."""
-    site = os.environ.get("SEO_AGENT_LIVE_SITE")
-    if not site:
-        pytest.skip("Define SEO_AGENT_LIVE_SITE para correr este test contra un sitio real")
+    """libreriademo.cl real: Shopify con colecciones de pediatría."""
     reader = SiteReader()
-    inv = await reader.explore(site)
-    assert inv["plataforma"]
-    if inv["colecciones"]:
-        page = await reader.read_page(inv["colecciones"][0]["url"], site)
-        assert page["h1"]
+    inv = await reader.explore("libreriademo.cl")
+    assert inv["plataforma"] == "shopify"
+    assert any(c["url"].endswith("/collections/pediatria") for c in inv["colecciones"])
+    page = await reader.read_page("/collections/pediatria", "libreriademo.cl")
+    assert page["h1"]

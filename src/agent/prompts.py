@@ -26,7 +26,7 @@ from src.agent.schemas import (
     TitleMetaOutput,
 )
 
-ModelRole = Literal["writer", "judge", "extractor"]
+ModelRole = Literal["writer", "planner", "judge", "extractor"]
 
 LOCALIZATION_RULE = (
     "- Escribe según `localizacion`: país, idioma y trato (tuteo o usted) indicados ahí. "
@@ -45,6 +45,11 @@ class PromptSpec:
     role: ModelRole
     # Esquema que ve el modelo, si difiere del público. Debe tener `to_output()`.
     llm_schema: type[BaseModel] | None = None
+    # Nivel de razonamiento de Gemini ("low" para tareas cortas y con validador). Vacío: el del modelo.
+    # Medido con gemini-4-neon: title/meta 31-42 s por defecto y 12-19 s con "low"; plan de URLs (PR-02)
+    # 175-209 s y 46-67 s; patrones (PR-01) 162 s y 80 s, con el mismo resultado. Solo PR-03 (redacción)
+    # y PR-04 (juez) razonan con el nivel del modelo.
+    thinking: str = ""
 
     @property
     def model_schema(self) -> type[BaseModel]:
@@ -77,7 +82,8 @@ PR01 = PromptSpec(
 """,
     temperature=0.4,
     output_schema=PR01Output,
-    role="writer",
+    role="planner",
+    thinking="low",
 )
 
 PR02 = PromptSpec(
@@ -94,7 +100,8 @@ PR02 = PromptSpec(
 """,
     temperature=0.3,
     output_schema=PR02Output,
-    role="writer",
+    role="planner",
+    thinking="low",
     llm_schema=PR02LLMOutput,
 )
 
@@ -132,6 +139,7 @@ TITLE_META = PromptSpec(
     temperature=0.4,
     output_schema=TitleMetaOutput,
     role="writer",
+    thinking="low",
 )
 
 PR04 = PromptSpec(
@@ -166,6 +174,7 @@ PR05 = PromptSpec(
     temperature=0.0,
     output_schema=PR05Output,
     role="extractor",
+    thinking="low",
     llm_schema=PR05LLMOutput,
 )
 
@@ -184,7 +193,8 @@ PR06 = PromptSpec(
 """,
     temperature=0.2,
     output_schema=PR06Output,
-    role="writer",
+    role="planner",
+    thinking="low",
 )
 
 INTENT = PromptSpec(
@@ -199,6 +209,7 @@ INTENT = PromptSpec(
     temperature=0.0,
     output_schema=IntentClassificationOutput,
     role="extractor",
+    thinking="low",
 )
 
 PROMPTS: dict[str, PromptSpec] = {p.id: p for p in (PR01, PR02, PR03, TITLE_META, PR04, PR05, PR06, INTENT)}

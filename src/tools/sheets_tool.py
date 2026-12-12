@@ -8,6 +8,7 @@ Se exponen de dos formas:
 from __future__ import annotations
 
 import re
+import threading
 import unicodedata
 from functools import lru_cache
 from typing import Any
@@ -36,9 +37,21 @@ def sheets_credentials():
     return agent_credentials(SHEETS_SCOPES)
 
 
+_local = threading.local()
+
+
 @lru_cache(maxsize=1)
+def _shared_credentials():
+    return sheets_credentials()
+
+
 def get_sheets_service():
-    return build("sheets", "v4", credentials=sheets_credentials(), cache_discovery=False)
+    """Un cliente por thread: httplib2 no es thread-safe y el agente llama herramientas en paralelo
+    (varias lecturas de la Sheet a la vez con un cliente compartido fallan con SSLError)."""
+    service = getattr(_local, "service", None)
+    if service is None:
+        service = _local.service = build("sheets", "v4", credentials=_shared_credentials(), cache_discovery=False)
+    return service
 
 
 # ---------------------------------------------------------------- helpers ----

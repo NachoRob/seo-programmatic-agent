@@ -16,7 +16,8 @@ COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY src ./src
-RUN uv sync --frozen --no-dev
+# El contenedor corre como `app`: un archivo que llega sin lectura para otros impide arrancar
+RUN chmod -R a+rX src && uv sync --frozen --no-dev
 
 ENV PATH="/app/.venv/bin:$PATH"
 

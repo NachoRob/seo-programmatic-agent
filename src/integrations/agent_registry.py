@@ -4,7 +4,8 @@ Usa el cliente nativo de ADK (`google.adk.integrations.agent_registry`) para
 listar los MCP del proyecto y construir sus `McpToolset`.
 
 Autenticación hacia el MCP (por servicio, ver `Settings.mcp_auth`):
-- secret_token: el MCP valida un Bearer estático (`MCP_AUTH_TOKEN`) guardado en Secret Manager. Se lee con ADC
+- secret_token: los MCP de D2B en Cloud Run son públicos a nivel IAM y validan un
+  Bearer estático (`MCP_AUTH_TOKEN`) guardado en Secret Manager. Se lee con ADC
   y se inyecta con `SecretBearerProvider`.
 - id_token: Cloud Run con IAM exige un *ID token* con audiencia = URL del
   servicio (`CloudRunIdTokenProvider`). Es el default para `*.run.app`.

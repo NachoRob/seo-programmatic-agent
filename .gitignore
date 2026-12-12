@@ -16,3 +16,16 @@ wheels/
 credentials*.json
 client_secret*.json
 token*.json
+
+# Claude Code
+.claude/
+
+# Bitácora interna y transcripciones de pruebas (conversaciones reales)
+BITACORA.md
+pruebas/
+
+# Terraform: estado y variables de cada instalación
+.terraform/
+*.tfstate*
+deployment/terraform/vars/*.tfvars
+!deployment/terraform/vars/*.example.tfvars

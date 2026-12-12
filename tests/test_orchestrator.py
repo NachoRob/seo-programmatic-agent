@@ -119,10 +119,10 @@ class FakeGSC:
         return copy.deepcopy(GSC_ROWS)
 
     async def list_sites(self):
-        return [{"siteUrl": "https://libreria-demo.cl/", "permissionLevel": "siteFullUser"},
-                {"siteUrl": "https://tienda.acme-telecom.cl/", "permissionLevel": "siteFullUser"},
-                {"siteUrl": "sc-domain:acme-telecom.cl", "permissionLevel": "siteRestrictedUser"},
-                {"siteUrl": "https://www.acme-telecom.cl/", "permissionLevel": "siteFullUser"},
+        return [{"siteUrl": "https://libreriademo.cl/", "permissionLevel": "siteFullUser"},
+                {"siteUrl": "https://tienda.telcodemo.cl/", "permissionLevel": "siteFullUser"},
+                {"siteUrl": "sc-domain:telcodemo.cl", "permissionLevel": "siteRestrictedUser"},
+                {"siteUrl": "https://www.telcodemo.cl/", "permissionLevel": "siteFullUser"},
                 {"siteUrl": "https://www.acme.cl/", "permissionLevel": "siteUnverifiedUser"}]
 
 
@@ -175,11 +175,16 @@ class FlowLLM:
         )
 
     def _pr_02(self, payload):
-        values = payload["valores_variables"]["ciudad"]
+        values = payload["valores_variables"].get("ciudad", [])
         pages = []
         for patron in payload["patrones"]:
             for kw in patron["keywords"]:
-                city = next(v for v in values if normalize_text(v) in kw["keyword"])
+                city = next((v for v in values if normalize_text(v) in kw["keyword"]), None)
+                if city is None:  # keyword forzada sin variable: página propia, sin datos por ciudad
+                    pages.append(PaginaPlanItem(
+                        url_propuesta=f"/seguros-auto/{slugify(kw['keyword'])}", keyword_principal=kw["keyword"],
+                        keywords_secundarias=[], hub="/seguros-auto/", variables={}))
+                    continue
                 pages.append(PaginaPlanItem(
                     url_propuesta=f"/seguros-auto/seguro-auto-{slugify(city)}", keyword_principal=kw["keyword"],
                     keywords_secundarias=[], hub="/seguros-auto/", variables={"ciudad": city},
@@ -446,7 +451,7 @@ def test_match_own_data():
 LIVE_INPUTS = {
     "Brief": [["clave", "valor"],
               ["nota", "Datos de prueba generados por los tests --live (cliente ficticio)"],
-              ["cliente", "ACME Seguros"], ["sitio", "https://www.acme.cl/"], ["pais", "Chile"],
+              ["cliente", "ACME Seguros"], ["sitio", "https://d2b.cl/"], ["pais", "Chile"],
               ["idioma", "es-CL"], ["trato", "tuteo"], ["tipo_schema", "Service"]],
     "Parámetros": [row if row[0] != "volumen_minimo" else ["volumen_minimo", 20] for row in default_parameter_rows()],
     "Semillas": [["keyword", "fuente", "volumen", "dificultad"],

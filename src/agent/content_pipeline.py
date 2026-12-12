@@ -276,9 +276,25 @@ class ContentPipeline:
             if not pending:
                 break
 
-        for state in states:
-            if state.result.status == "aprobada":
-                await self._post_process(state)
+        approved = [s for s in states if s.result.status == "aprobada"]
+        # El schema de cada página no depende de las demás: en paralelo. Los enlaces van en orden,
+        # porque cada página evita los anchors que ya usaron las anteriores.
+        # Los enlaces se proponen a la vez y se validan en orden: cada página evita los anchors de las
+        # anteriores. Si por un anchor repetido una página queda bajo el mínimo, se vuelve a proponer sola.
+        _, *proposals = await asyncio.gather(
+            asyncio.gather(*(self._guarded(self._schema, s, "error_schema") for s in approved)),
+            *(self._propose_links(s) for s in approved), return_exceptions=True)
+        for state, proposal in zip(approved, proposals):
+            try:
+                if isinstance(proposal, BaseException):
+                    raise proposal
+                check = self._check_links(state, proposal)
+                repeated = any("anchor_repetido" in r["issues"] for r in check["rejected"])
+                if repeated and not check["cumple_minimos"]:
+                    check = self._check_links(state, await self._propose_links(state))
+                self._apply_links(state, check)
+            except Exception as e:  # noqa: BLE001 - el lote sigue
+                state.result.issues.append(f"error_enlaces: {e}")
         return [s.result for s in states]
 
     def _feedback(
@@ -314,15 +330,12 @@ class ContentPipeline:
 
     # --------------------------------------------------- pasos posteriores ----
 
-    async def _post_process(self, state: _RowState) -> None:
+    @staticmethod
+    async def _guarded(step, state: _RowState, label: str) -> None:
         try:
-            await self._schema(state)
+            await step(state)
         except Exception as e:  # noqa: BLE001 - el lote sigue
-            state.result.issues.append(f"error_schema: {e}")
-        try:
-            await self._links(state)
-        except Exception as e:  # noqa: BLE001
-            state.result.issues.append(f"error_enlaces: {e}")
+            state.result.issues.append(f"{label}: {e}")
 
     async def _schema(self, state: _RowState) -> None:
         job, content = state.job, state.result.contenido
@@ -340,25 +353,34 @@ class ContentPipeline:
         if not check["valid"]:
             state.result.issues.append("schema_invalido")
 
-    async def _links(self, state: _RowState) -> None:
-        job, content = state.job, state.result.contenido
-        text = content.as_text()
+    def _link_targets(self, job: PageJob) -> tuple[list[PageJob], list[str]]:
         siblings = [j for j in self._jobs if j.hub == job.hub and j.url != job.url]
-        existing = self.existing_urls[:MAX_EXISTING_URLS_FOR_LINKS]
-        output = await self.llm.generate(PR06.id, {
-            "contenido": text,
+        return siblings, self.existing_urls[:MAX_EXISTING_URLS_FOR_LINKS]
+
+    async def _propose_links(self, state: _RowState) -> Any:
+        job = state.job
+        siblings, existing = self._link_targets(job)
+        return await self.llm.generate(PR06.id, {
+            "contenido": state.result.contenido.as_text(),
             "url_origen": job.url,
             "hub": job.hub,
             "hermanas": [{"url": s.url, "keyword": s.keyword} for s in siblings],
             "urls_existentes": existing,
-            "anchors_usados": self.anchors_usados,
+            "anchors_usados": list(self.anchors_usados),
             "localizacion": self._localizacion(),
         })
+
+    def _check_links(self, state: _RowState, output: Any) -> dict:
+        job = state.job
+        siblings, existing = self._link_targets(job)
         check = validate_internal_links(
-            [e.model_dump() for e in output.enlaces], text, job.url, job.hub,
+            [e.model_dump() for e in output.enlaces], state.result.contenido.as_text(), job.url, job.hub,
             [s.url for s in siblings], existing, self.anchors_usados,
         )
+        return {**check, "sin_lugar": output.sin_lugar}
+
+    def _apply_links(self, state: _RowState, check: dict) -> None:
         self.anchors_usados.extend(link["anchor"] for link in check["valid_links"])
-        state.result.enlaces = {**check, "sin_lugar": output.sin_lugar}
+        state.result.enlaces = check
         if not check["cumple_minimos"]:
             state.result.issues.append("enlaces_bajo_minimo")

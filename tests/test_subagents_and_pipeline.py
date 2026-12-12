@@ -163,9 +163,13 @@ def test_subagents_models_temperatures_and_schemas():
         agent = build_subagent(PROMPTS[prompt_id], settings)
         assert agent.generate_content_config.temperature == temp
         assert agent.output_schema is PROMPTS[prompt_id].model_schema
-    assert build_subagent(PR03, settings).model == settings.writer_model
-    assert build_subagent(PR04, settings).model == settings.judge_model
-    assert build_subagent(PR04, settings).model != build_subagent(PR03, settings).model
+    assert build_subagent(PR03, settings).model.model == settings.writer_model
+    assert build_subagent(PR04, settings).model.model == settings.judge_model
+    for prompt_id in ("PR-01", "PR-02", "PR-06"):
+        assert build_subagent(PROMPTS[prompt_id], settings).model.model == settings.planner_model
+    assert build_subagent(PROMPTS["P1-16"], settings).model.model == settings.writer_model  # lo audita el juez
+    assert build_subagent(PR04, settings).model.model != build_subagent(PR03, settings).model.model
+    assert build_subagent(PR03, settings).model.retry_options.attempts == settings.model_retry_attempts
     assert build_subagent(PR02, settings).output_schema is PR02LLMOutput
     assert build_subagent(PR05, settings).output_schema is PR05LLMOutput
 
@@ -508,3 +512,66 @@ async def test_live_pipeline_single_row():
     assert result.juicio is not None and 1 <= result.juicio.score <= 5
     assert detect_voseo(result.contenido.as_text()) == []
     print("\nINTRO:", result.contenido.intro, "\nCTA:", result.contenido.cta)
+
+
+# ------------------------------------------- topes de tiempo y enlaces a la vez ----
+
+def test_every_model_call_has_a_time_limit_and_short_tasks_think_less():
+    settings = Settings(model_call_timeout_s=90)
+    writer = build_subagent(PR03, settings).generate_content_config
+    assert writer.http_options.timeout == 90_000 and writer.thinking_config is None
+    assert build_subagent(PR04, settings).generate_content_config.thinking_config is None
+    for prompt_id in ("PR-01", "PR-02", "P1-16", "PR-05", "PR-06", "P1-06"):
+        config = build_subagent(PROMPTS[prompt_id], settings).generate_content_config
+        assert config.thinking_config.thinking_level.value.lower() == "low", prompt_id
+
+
+async def test_stuck_model_call_is_retried_and_then_reported():
+    import asyncio
+
+    from src.agent.subagents import AdkStructuredLLM
+
+    class Stuck(AdkStructuredLLM):
+        def __init__(self, stuck_calls):
+            self.settings = Settings(model_call_timeout_s=0.01, model_call_attempts=2)
+            self.stuck_calls, self.calls = stuck_calls, 0
+
+        async def _generate(self, prompt_id, payload):
+            self.calls += 1
+            if self.calls <= self.stuck_calls:
+                await asyncio.sleep(5)
+            return "ok"
+
+    once = Stuck(1)
+    assert await once.generate("PR-03", {}) == "ok" and once.calls == 2
+    always = Stuck(5)
+    with pytest.raises(TimeoutError, match="DEADLINE_EXCEEDED"):
+        await always.generate("PR-03", {})
+    assert always.calls == 2
+
+
+async def test_links_are_proposed_together_and_repeated_anchors_are_proposed_again():
+    import asyncio
+
+    class LinkLLM(FakeLLM):
+        running = peak = 0
+
+        async def generate(self, prompt_id, payload):
+            if prompt_id != "PR-06":
+                return await super().generate(prompt_id, payload)
+            self.calls.append((prompt_id, payload))
+            LinkLLM.running += 1
+            LinkLLM.peak = max(LinkLLM.peak, LinkLLM.running)
+            await asyncio.sleep(0.01)
+            LinkLLM.running -= 1
+            intro = payload["contenido"].split("\n\n")[1]
+            anchor = "seguro de auto" if "seguro de auto" not in payload["anchors_usados"] else "parte en $12.990"
+            return PR06Output(enlaces=[EnlacePropuesto(destino=payload["hub"], parrafo_literal=intro, anchor=anchor,
+                                                       justificacion="hub")], sin_lugar=[])
+
+    llm = LinkLLM()
+    report = await pipeline(llm).run([job("santiago"), job("temuco"), job("arica")])
+    assert LinkLLM.peak == 3  # las tres propuestas corren a la vez
+    anchors = [r.enlaces["valid_links"][0]["anchor"] for r in report.rows[:2]]
+    assert anchors[0] == "seguro de auto" and anchors[1] == "parte en $12.990"
+    assert len(llm.payloads("PR-06")) > 3  # las que repitieron anchor se propusieron de nuevo

@@ -118,33 +118,56 @@ def _memory_user_id(dominio: str) -> str:
 
 
 class VertexMemoryBankStore:
-    """Memory Bank de Vertex AI, con `user_id` = dominio del cliente."""
+    """Memory Bank de Vertex AI, con `user_id` = dominio del cliente.
 
-    def __init__(self, memory_service: Any, app_name: str = APP_NAME):
-        self.memory_service = memory_service
+    Usa el SDK directo y no `VertexAiMemoryBankService` de ADK porque ese `search_memory`
+    no deja pasar `top_k` (por defecto devuelve 3 memorias, y las reglas del cliente
+    tienen que llegar todas). Cada hecho se guarda textual, sin consolidación por LLM,
+    con un ID derivado de su texto: repetirlo en otro run no lo duplica.
+    """
+
+    def __init__(self, project: str, location: str, agent_engine_id: str,
+                 app_name: str = APP_NAME, top_k: int = 30, client: Any = None):
+        self.project, self.location = project, location
+        self.name = f"reasoningEngines/{agent_engine_id}"
         self.app_name = app_name
+        self.top_k = top_k
+        self._client = client
+
+    def _memories(self) -> Any:
+        if self._client is None:
+            import agentplatform
+
+            self._client = agentplatform.Client(project=self.project, location=self.location).aio
+        return self._client.memory_banks.memories
+
+    def _scope(self, dominio: str) -> dict[str, str]:
+        return {"app_name": self.app_name, "user_id": _memory_user_id(dominio)}
 
     async def recall(self, dominio: str, query: str) -> list[str]:
-        response = await self.memory_service.search_memory(
-            app_name=self.app_name, user_id=_memory_user_id(dominio), query=query
+        """Hasta `top_k` hechos del cliente, del más al menos parecido a `query`."""
+        retrieved = await self._memories().retrieve(
+            name=self.name, scope=self._scope(dominio),
+            similarity_search_params={"search_query": query, "top_k": self.top_k},
         )
         facts = []
-        for memory in response.memories:
-            text = "".join(p.text or "" for p in (memory.content.parts or []))
-            if text and text not in facts:
-                facts.append(text)
+        async for item in retrieved:
+            fact = item.memory.fact if item.memory else None
+            if fact and fact not in facts:
+                facts.append(fact)
         return facts
 
     async def remember(self, dominio: str, facts: list[str]) -> None:
-        from google.adk.memory.memory_entry import MemoryEntry
-
-        if not facts:
-            return
-        await self.memory_service.add_memory(
-            app_name=self.app_name,
-            user_id=_memory_user_id(dominio),
-            memories=[MemoryEntry(content=types.Content(role="user", parts=[types.Part(text=f)])) for f in facts],
-        )
+        for fact in facts:
+            memory_id = "m" + hashlib.sha256(fact.encode()).hexdigest()[:40]
+            try:
+                await self._memories().create(
+                    name=self.name, fact=fact, scope=self._scope(dominio),
+                    config={"memory_id": memory_id, "wait_for_completion": True},
+                )
+            except Exception as exc:  # el SDK no tiene un error propio para "ya existe"
+                if "already exists" not in str(exc).lower():
+                    raise
 
 
 class JsonFileMemoryStore:
@@ -326,12 +349,9 @@ def build_stores(settings: Settings | None = None) -> tuple[RunStateStore, Clien
     state_store: RunStateStore = (FirestoreStateStore(client) if client
                                   else JsonFileStateStore(base / "runs"))
     if settings.agent_engine_id:
-        from google.adk.memory import VertexAiMemoryBankService
-
-        memory: ClientMemoryStore = VertexMemoryBankStore(VertexAiMemoryBankService(
-            project=settings.vertex_project_id, location=settings.vertex_location,
-            agent_engine_id=settings.agent_engine_id,
-        ))
+        # El Agent Engine vive en una región (`location`), no en "global" como los modelos.
+        memory: ClientMemoryStore = VertexMemoryBankStore(
+            settings.vertex_project_id, settings.location, settings.agent_engine_id)
     elif client:
         memory = FirestoreMemoryStore(client)
     else:
