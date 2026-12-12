@@ -579,7 +579,7 @@ class SiteReader:
         """Arma el inventario del sitio: plataforma, URLs del sitemap y colecciones.
 
         Args:
-            domain: Dominio sin esquema ni www (ej. "libreria-demo.cl").
+            domain: Dominio sin esquema ni www (ej. "libreriademo.cl").
 
         Returns:
             {"dominio", "base_url", "plataforma", "reglas_url", "urls",

@@ -2,6 +2,7 @@
 
 import datetime as dt
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from google.api_core import exceptions
@@ -166,16 +167,58 @@ def test_build_stores_firestore_backend(monkeypatch):
 
 
 def test_build_stores_memory_bank_when_agent_engine(monkeypatch):
-    import google.adk.memory as adk_memory
-
     from src.agent.memory_manager import VertexMemoryBankStore
 
     monkeypatch.setattr("src.agent.memory_manager.firestore_client", lambda settings: FakeFirestore())
-    monkeypatch.setattr(adk_memory, "VertexAiMemoryBankService", lambda **kw: ("memory-bank", kw))
     state, memory = build_stores(Settings(state_backend="firestore", agent_engine_id="123"))
     assert isinstance(state, FirestoreStateStore)  # Firestore sigue siendo el estado de los runs
     assert isinstance(memory, VertexMemoryBankStore)
-    assert memory.memory_service[1]["agent_engine_id"] == "123"
+    assert memory.name == "reasoningEngines/123"
+    assert memory.location == "us-central1"  # región del Agent Engine, no "global"
+
+
+class FakeMemoryBank:
+    """Imita `client.memory_banks.memories` del SDK: IDs únicos y búsqueda con `top_k`."""
+
+    def __init__(self):
+        self.memory_banks = SimpleNamespace(memories=self)
+        self.rows: dict[str, tuple[dict, str]] = {}
+
+    async def create(self, *, name, fact, scope, config):
+        if config["memory_id"] in self.rows:
+            raise RuntimeError("400 INVALID_ARGUMENT. Memory with user-provided ID 'x' already exists.")
+        self.rows[config["memory_id"]] = (scope, fact)
+
+    async def retrieve(self, *, name, scope, similarity_search_params):
+        async def results():
+            hits = [f for s, f in self.rows.values() if s == scope]
+            for fact in hits[: similarity_search_params["top_k"]]:
+                yield SimpleNamespace(memory=SimpleNamespace(fact=fact))
+        return results()
+
+
+async def test_memory_bank_store_dedupes_and_scopes_by_domain():
+    from src.agent.memory_manager import VertexMemoryBankStore
+
+    bank = FakeMemoryBank()
+    store = VertexMemoryBankStore("p", "us-central1", "123", client=bank)
+    await store.remember("Cliente.cl", ["regla 1", "regla 2"])
+    await store.remember("cliente.cl", ["regla 1"])  # repetida en otro run: no se duplica
+    await store.remember("otro.cl", ["regla ajena"])
+    assert await store.recall("cliente.cl", "tono") == ["regla 1", "regla 2"]
+    assert len(bank.rows) == 3
+
+
+async def test_memory_bank_store_propagates_other_errors():
+    from src.agent.memory_manager import VertexMemoryBankStore
+
+    bank = FakeMemoryBank()
+
+    async def boom(**kwargs):
+        raise RuntimeError("403 PERMISSION_DENIED")
+    bank.create = boom
+    with pytest.raises(RuntimeError, match="PERMISSION_DENIED"):
+        await VertexMemoryBankStore("p", "us-central1", "123", client=bank).remember("c.cl", ["x"])
 
 
 # -------------------------------------------------------------------- live ----

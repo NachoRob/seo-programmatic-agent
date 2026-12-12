@@ -23,7 +23,7 @@ from src.config import Settings
 from tests.test_orchestrator import FakeEmbedder, FakeGSC, FakeSheets, FlowLLM
 
 # ID con forma real (25+ caracteres), como el que viene en una URL de Google Sheets
-REAL_ID = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd"  # ID ficticio con formato real
+REAL_ID = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd"
 SID = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-acme"
 URL = f"https://docs.google.com/spreadsheets/d/{SID}/edit?gid=0#gid=0"
 SA = "seo-programmatic-agent@your-gcp-project.iam.gserviceaccount.com"
@@ -389,7 +389,7 @@ def test_verify_chat_token_rejects_other_issuers(monkeypatch, caplog):
 
 # ----------------------------------------------- app como complemento de Workspace ----
 
-ENDPOINT = "https://seo-programmatic-agent-la26zohasa-uc.a.run.app/chat"
+ENDPOINT = "https://seo-programmatic-agent-abc123xyz-uc.a.run.app/chat"
 
 
 def addon_message(text, thread=THREAD):

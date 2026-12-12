@@ -43,13 +43,21 @@ class Settings(BaseModel):
 
     # Vertex AI (Gemini y embeddings)
     vertex_project: str | None = None  # por defecto, project_id
-    vertex_location: str = "us-central1"
+    vertex_location: str = "global"
 
     # Modelos. Regla de oro: el juez nunca es el modelo que redactó.
-    orchestrator_model: str = "gemini-2.5-pro"  # agente conversacional (Google Chat / adk web)
-    writer_model: str = "gemini-2.5-pro"  # PR-01, PR-02, PR-03, P1-16, PR-06
-    judge_model: str = "gemini-2.5-flash"  # PR-04
-    extractor_model: str = "gemini-2.5-flash"  # PR-05, clasificación de intención (P1-06)
+    # Los Gemini 3.x y 4 solo están en la ubicación "global" de Vertex (vertex_location). Nunca gemini-4-argon: costo.
+    orchestrator_model: str = "gemini-4-neon"  # agente conversacional (Google Chat / adk web)
+    writer_model: str = "gemini-4-neon"  # PR-03 y P1-16: lo que audita el juez
+    # PR-01, PR-02 y PR-06: tareas de estructura con validador detrás. Con Neon tardaban 30 a 100 s por
+    # llamada; con Hydrogen, 4 a 30 s.
+    planner_model: str = "gemini-4-hydrogen"
+    judge_model: str = "gemini-4-hydrogen"  # PR-04
+    extractor_model: str = "gemini-4-hydrogen"  # PR-05, clasificación de intención (P1-06)
+    model_retry_attempts: int = 5  # reintentos ante 429/5xx de Vertex (cuota agotada, saturación)
+    # Tope por llamada a Gemini. Sin tope, una llamada pegada (se han visto de 20 minutos) frena todo el turno.
+    model_call_timeout_s: float = 150.0
+    model_call_attempts: int = 2  # intentos de una llamada de sub-agente que se pasó del tope
     embedding_model: str = "text-multilingual-embedding-002"
 
     # Estado de los runs y lock de Google Chat: "firestore" (sobrevive a Cloud Run)
@@ -77,6 +85,22 @@ class Settings(BaseModel):
     # Plazo total desde que Chat envía el evento (corta en 30 s; margen para la red y el arranque)
     chat_deadline_seconds: float = 25.0
     chat_history_events: int = 60  # eventos de la conversación que se guardan (los más recientes)
+    # Tras estos días sin mensajes, la conversación parte con el historial en blanco (el estado se conserva)
+    chat_stale_days: float = 3.0
+
+    # Seguimiento de URL críticas (revisión programada, sin LLM). Compara los últimos `watch_days` días con
+    # datos contra los anteriores y avisa en Google Chat solo si la caída es importante.
+    watch_days: int = 7
+    watch_drop_pct: float = 30.0  # caída mínima de clics o impresiones, en %
+    watch_min_clicks: int = 20  # piso de clics del período anterior
+    watch_min_impressions: int = 200  # piso de impresiones del período anterior
+    watch_position_drop: float = 3.0  # posiciones perdidas
+    watch_realert_days: int = 7  # no repetir el aviso de una misma URL antes de estos días
+    # Endpoint /cron/seguimiento: audiencia del token OIDC de Cloud Scheduler (URL del endpoint; varias
+    # separadas por ";") y cuenta que lo firma (por defecto, `service_account`). Sin audiencia, en
+    # producción el endpoint rechaza todo; en local (sin `chat_audience`) no verifica.
+    cron_audience: str | None = None
+    cron_service_account: str | None = None
 
     # Pestañas de la Sheet del cliente (entrada)
     parameters_tab: str = "Parámetros"
@@ -133,6 +157,7 @@ class Settings(BaseModel):
             "vertex_location": "SEO_AGENT_VERTEX_LOCATION",
             "orchestrator_model": "SEO_AGENT_ORCHESTRATOR_MODEL",
             "writer_model": "SEO_AGENT_WRITER_MODEL",
+            "planner_model": "SEO_AGENT_PLANNER_MODEL",
             "judge_model": "SEO_AGENT_JUDGE_MODEL",
             "extractor_model": "SEO_AGENT_EXTRACTOR_MODEL",
             "embedding_model": "SEO_AGENT_EMBEDDING_MODEL",
@@ -142,6 +167,8 @@ class Settings(BaseModel):
             "chat_audience": "SEO_AGENT_CHAT_AUDIENCE",
             "chat_sync_seconds": "SEO_AGENT_CHAT_SYNC_SECONDS",
             "chat_deadline_seconds": "SEO_AGENT_CHAT_DEADLINE_SECONDS",
+            "cron_audience": "SEO_AGENT_CRON_AUDIENCE",
+            "cron_service_account": "SEO_AGENT_CRON_SERVICE_ACCOUNT",
             "local_state_dir": "SEO_AGENT_LOCAL_STATE_DIR",
             "state_backend": "SEO_AGENT_STATE_BACKEND",
             "firestore_database": "SEO_AGENT_FIRESTORE_DATABASE",

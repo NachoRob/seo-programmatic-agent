@@ -290,3 +290,20 @@ def test_live_read_parameters_and_brief(live_sheet_id):
     result = read_parameters_and_brief(live_sheet_id)
     assert set(result) == {"parameters", "brief", "raw_parameters"}
     assert 1 <= result["parameters"]["min_judge_score"] <= 5
+
+
+def test_sheets_service_is_one_per_thread(monkeypatch):
+    import threading
+
+    from src.tools import sheets_tool
+
+    monkeypatch.setattr(sheets_tool, "_local", threading.local())
+    monkeypatch.setattr(sheets_tool, "_shared_credentials", lambda: "creds")
+    monkeypatch.setattr(sheets_tool, "build", lambda *a, **k: object())
+    main = sheets_tool.get_sheets_service()
+    assert sheets_tool.get_sheets_service() is main
+    other = []
+    t = threading.Thread(target=lambda: other.append(sheets_tool.get_sheets_service()))
+    t.start()
+    t.join()
+    assert other[0] is not main

@@ -26,9 +26,11 @@ evita dos turnos a la vez en la misma conversación.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import logging
 import re
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Protocol
 
@@ -37,6 +39,15 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from src.agent.memory_manager import InMemoryRunLock, RunLock, build_run_lock
 from src.agent.service import sheet_url
 from src.config import Settings, get_settings
+from src.telemetria import (
+    AgentTelemetry,
+    TurnTracker,
+    obtener_telemetria,
+    parse_cloud_trace_context,
+    reset_active_turn,
+    set_active_turn,
+    should_enable_otel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +289,34 @@ def verify_chat_token(authorization: str | None, audiences: str | list[str]) -> 
     raise HTTPException(status_code=401, detail="Token de Google Chat inválido")
 
 
+def verify_cron_token(authorization: str | None, settings: Settings) -> None:
+    """Verifica que la revisión programada la llame Cloud Scheduler con la cuenta esperada.
+
+    Token OIDC de Google con audiencia = URL del endpoint y email = `cron_service_account` (o la cuenta
+    del agente). Sin `cron_audience`: en producción (hay `chat_audience`) se rechaza; en local no se verifica.
+    """
+    from google.auth.transport import requests as google_requests
+    from google.oauth2 import id_token
+
+    if not settings.cron_audience:
+        if settings.chat_audience:
+            raise HTTPException(status_code=403, detail="La revisión programada no está configurada")
+        return
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Falta el token")
+    token = authorization.split(" ", 1)[1]
+    expected = settings.cron_service_account or settings.service_account
+    for audience in (a.strip() for a in re.split(r"[;,]", settings.cron_audience) if a.strip()):
+        try:
+            claims = id_token.verify_oauth2_token(token, google_requests.Request(), audience=audience)
+        except ValueError:
+            continue
+        if claims.get("email_verified", False) and claims.get("email") == expected:
+            return
+    logger.warning("Token de la revisión programada rechazado. Claims sin verificar: %s", _unverified_claims(token))
+    raise HTTPException(status_code=401, detail="Token inválido")
+
+
 # ------------------------------------------------------------------ servidor ----
 
 class Conversation(Protocol):
@@ -296,12 +335,18 @@ class ChatBot:
     LOCK_TTL_S = 3600  # un turno con generación de contenido; si la instancia muere, el lock vence solo
 
     def __init__(self, conversation: Conversation, poster: ChatPoster, settings: Settings, lock: RunLock,
-                 now: Callable[[], dt.datetime] | None = None):
+                 now: Callable[[], dt.datetime] | None = None,
+                 telemetry: AgentTelemetry | None = None):
         self.conversation = conversation
         self.poster = poster
         self.settings = settings
         self.lock = lock
         self.now = now or (lambda: dt.datetime.now(dt.UTC))
+        self._telemetry = telemetry
+        self._warmed_up = False
+
+    def _get_telemetry(self) -> AgentTelemetry:
+        return self._telemetry if self._telemetry is not None else obtener_telemetria()
 
     def sync_budget(self, req: ChatRequest) -> float:
         """Segundos que la respuesta HTTP puede esperar el turno antes de contestar "trabajando".
@@ -343,24 +388,58 @@ class ChatBot:
         except Exception:  # noqa: BLE001
             logger.exception("No pude publicar en Google Chat")
 
-    async def handle(self, event: dict, background: BackgroundTasks, endpoint_url: str | None = None) -> dict:
+    async def handle(self, event: dict, background: BackgroundTasks, endpoint_url: str | None = None,
+                     trace_header: str | None = None) -> dict:
         req = parse_chat_event(event)
         req.endpoint_url = endpoint_url
+        telemetry = self._get_telemetry()
+        trace_id, span_id = parse_cloud_trace_context(trace_header)
         if req.command == "ignore":
             return {}
         if req.command == "welcome":
+            telemetry.record_action(
+                "added_to_space",
+                outcome="ok",
+                channel="google_chat",
+                user_id=req.user_name,
+                space_id=req.space_name,
+                trace_id=trace_id,
+                span_id=span_id,
+            )
             return self._reply(req, WELCOME_TEXT)
 
         owner = f"{req.user_name or 'chat'}:{id(req)}"
         if not await self.lock.acquire(self.lock_key(req.conversation_id), owner, self.LOCK_TTL_S):
+            telemetry.record_action(
+                "busy_rejected",
+                outcome="rechazado",
+                channel="google_chat",
+                user_id=req.user_name,
+                space_id=req.space_name,
+                trace_id=trace_id,
+                span_id=span_id,
+            )
             return self._reply(req, BUSY_TEXT)
 
         turn = _Turn()
         budget = self.sync_budget(req)
+        cold_start = (not self._warmed_up) or (budget < self.settings.chat_sync_seconds)
+        self._warmed_up = True
         if budget < self.settings.chat_sync_seconds:
             logger.warning("Evento de Chat con %.1f s de retraso al llegar: espero %.1f s antes de responder",
                            self.settings.chat_deadline_seconds - budget, budget)
-        task = asyncio.create_task(self._run_turn(req, turn, owner))
+        turn_tracker = telemetry.track_turn(
+            channel="google_chat",
+            session_id=req.conversation_id,
+            user_id=req.user_name,
+            space_id=req.space_name,
+            model=self.settings.orchestrator_model,
+            cold_start=cold_start,
+            delivery_mode="sync",
+            trace_id=trace_id,
+            span_id=span_id,
+        )
+        task = asyncio.create_task(self._run_turn(req, turn, owner, turn_tracker))
         early = asyncio.create_task(turn.early.wait())
         await asyncio.wait({task, early}, timeout=budget, return_when=asyncio.FIRST_COMPLETED)
         early.cancel()
@@ -370,10 +449,12 @@ class ChatBot:
                 background.add_task(self._post, req, extra)
             return self._reply(req, chunks[0])
         turn.detached = True
+        turn_tracker.set_delivery_mode("async_fallback")
         background.add_task(self._finish, req, task)
         return self._reply(req, turn.announcement or WORKING_TEXT)
 
-    async def _run_turn(self, req: ChatRequest, turn: _Turn, owner: str) -> list[str]:
+    async def _run_turn(self, req: ChatRequest, turn: _Turn, owner: str,
+                        turn_tracker: TurnTracker) -> list[str]:
         from src.agent.chat_agent import set_notifier, split_chat_text
 
         async def notifier(text: str) -> None:
@@ -384,14 +465,19 @@ class ChatBot:
                 await self._post(req, text)
 
         set_notifier(notifier)  # la tarea tiene su propio contexto: no afecta a otros turnos
-        try:
-            reply = await self.conversation.run(req.conversation_id, req.text, req.user_display_name)
-            return split_chat_text(reply) or ["Listo."]
-        except Exception:  # noqa: BLE001 - la persona siempre recibe una respuesta
-            logger.exception("Falló el turno del agente (conversación=%s)", req.conversation_id)
-            return [ERROR_TEXT]
-        finally:
-            await self.lock.release(self.lock_key(req.conversation_id), owner)
+        async with turn_tracker:
+            token = set_active_turn(turn_tracker)
+            try:
+                reply = await self.conversation.run(req.conversation_id, req.text, req.user_display_name)
+                return split_chat_text(reply) or ["Listo."]
+            except Exception as exc:  # noqa: BLE001 - la persona siempre recibe una respuesta
+                turn_tracker.set_outcome("error")
+                turn_tracker.error_type = type(exc).__name__
+                logger.exception("Falló el turno del agente (conversación=%s)", req.conversation_id)
+                return [ERROR_TEXT]
+            finally:
+                reset_active_turn(token)
+                await self.lock.release(self.lock_key(req.conversation_id), owner)
 
     async def _finish(self, req: ChatRequest, task: asyncio.Task) -> None:
         for chunk in await task:
@@ -414,7 +500,17 @@ def create_app(
 
         conversation = ChatConversation(build_chat_agent(settings), build_conversation_store(settings), settings)
     bot = ChatBot(conversation, poster or GoogleChatPoster(), settings, lock)
-    app = FastAPI(title="SEO programático · Google Chat")
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if should_enable_otel():
+            obtener_telemetria().setup()
+        try:
+            yield
+        finally:
+            obtener_telemetria().flush()
+
+    app = FastAPI(title="SEO programático · Google Chat", lifespan=lifespan)
     app.state.bot = bot
 
     @app.get("/health")
@@ -429,7 +525,23 @@ def create_app(
         event = await request.json()
         # URL pública del endpoint (los botones de complementos de Workspace la necesitan)
         endpoint_url = f"https://{request.headers.get('host', '')}{request.url.path}"
-        return await bot.handle(event, background, endpoint_url)
+        return await bot.handle(
+            event,
+            background,
+            endpoint_url,
+            trace_header=request.headers.get("x-cloud-trace-context"),
+        )
+
+    @app.post("/cron/seguimiento")
+    async def cron_watch(request: Request, forzar: bool = False) -> dict:
+        """Revisión programada de las URL críticas (Cloud Scheduler). `?forzar=true` publica siempre."""
+        verify_cron_token(request.headers.get("authorization"), settings)
+        from src.agent.chat_agent import get_actions
+
+        summary = await get_actions().run_watches(bot.poster, force=forzar)
+        logger.warning("Revisión de URL críticas: %s seguimientos, %s avisos, %s errores",
+                       summary["seguimientos"], summary["avisos"], summary["errores"])
+        return summary
 
     return app
 

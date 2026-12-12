@@ -8,10 +8,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 from typing import Any, Protocol
 
+import httpx
 from google.adk.agents import LlmAgent
 from google.adk.runners import InMemoryRunner
 from google.genai import types
@@ -23,6 +26,7 @@ from src.config import Settings, get_settings
 from src.tools.seo_deterministic import compute_cosine_similarity_matrix
 
 APP_NAME = "seo_programatico"
+logger = logging.getLogger(__name__)
 
 
 class StructuredLLM(Protocol):
@@ -42,8 +46,28 @@ def configure_vertex_env(settings: Settings | None = None) -> None:
 
 
 def model_for(spec: PromptSpec, settings: Settings) -> str:
-    return {"writer": settings.writer_model, "judge": settings.judge_model,
+    return {"writer": settings.writer_model, "planner": settings.planner_model, "judge": settings.judge_model,
             "extractor": settings.extractor_model}[spec.role]
+
+
+def gemini(model: str, settings: Settings | None = None):
+    """Modelo de ADK con reintentos exponenciales ante cuota agotada (429) o errores 5xx de Vertex."""
+    from google.adk.models.google_llm import Gemini
+
+    settings = settings or get_settings()
+    return Gemini(model=model, retry_options=types.HttpRetryOptions(
+        attempts=settings.model_retry_attempts, initial_delay=2.0, max_delay=30.0, exp_base=2.0,
+        http_status_codes=[429, 500, 502, 503, 504]))
+
+
+def call_config(settings: Settings, temperature: float | None = None, thinking: str = "") -> types.GenerateContentConfig:
+    """Configuración de cada llamada: tope de tiempo (una llamada pegada falla en vez de frenar el
+    turno) y, si se pide, nivel de razonamiento."""
+    return types.GenerateContentConfig(
+        temperature=temperature,
+        http_options=types.HttpOptions(timeout=int(settings.model_call_timeout_s * 1000)),
+        thinking_config=types.ThinkingConfig(thinking_level=thinking) if thinking else None,
+    )
 
 
 def build_subagent(spec: PromptSpec, settings: Settings | None = None) -> LlmAgent:
@@ -52,13 +76,13 @@ def build_subagent(spec: PromptSpec, settings: Settings | None = None) -> LlmAge
     instruction = spec.instruction()
     return LlmAgent(
         name=spec.agent_name,
-        model=model_for(spec, settings),
+        model=gemini(model_for(spec, settings), settings),
         description=f"{spec.id} ({spec.step})",
         # Callable: evita que ADK interprete {variables} del texto como estado
         instruction=lambda _ctx: instruction,
         output_schema=spec.model_schema,
         include_contents="none",
-        generate_content_config=types.GenerateContentConfig(temperature=spec.temperature),
+        generate_content_config=call_config(settings, temperature=spec.temperature, thinking=spec.thinking),
         disallow_transfer_to_parent=True,
         disallow_transfer_to_peers=True,
     )
@@ -79,19 +103,53 @@ class AdkStructuredLLM:
         return self._runners[prompt_id]
 
     async def generate(self, prompt_id: str, payload: dict) -> BaseModel:
+        """Una llamada con tope de tiempo. Si se pasa del tope se reintenta: las llamadas pegadas son
+        esporádicas y la siguiente suele responder en segundos."""
+        attempts = max(1, self.settings.model_call_attempts)
+        for attempt in range(1, attempts + 1):
+            try:
+                # Margen sobre el tope HTTP para los reintentos propios del cliente ante 429/5xx
+                return await asyncio.wait_for(self._generate(prompt_id, payload),
+                                              self.settings.model_call_timeout_s * 2)
+            except (TimeoutError, httpx.TimeoutException) as e:
+                logger.warning("%s no respondió a tiempo (intento %d de %d): %s", prompt_id, attempt, attempts,
+                               type(e).__name__)
+                if attempt == attempts:
+                    raise TimeoutError(f"DEADLINE_EXCEEDED: {prompt_id} no respondió a tiempo") from e
+        raise AssertionError("inalcanzable")
+
+    async def _generate(self, prompt_id: str, payload: dict) -> BaseModel:
+        from src.telemetria import get_active_turn, obtener_telemetria
+
         spec = PROMPTS[prompt_id]
+        model_name = model_for(spec, self.settings)
         runner = self._runner(prompt_id)
         session = await runner.session_service.create_session(app_name=APP_NAME, user_id="pipeline")
         message = types.Content(role="user", parts=[types.Part(text=json.dumps(payload, ensure_ascii=False))])
 
+        parent = get_active_turn()
+        tracker = obtener_telemetria().track_turn(
+            channel="pipeline",
+            session_id=parent.session_id if parent else session.id,
+            user_hash=parent.user_hash if parent else None,
+            space_hash=parent.space_hash if parent else None,
+            model=model_name,
+            delivery_mode="subagent",
+            trace_id=parent.trace_id if parent else None,
+            span_id=parent.span_id if parent else None,
+        )
+        tracker.seed_trigger_tool(prompt_id)
+
         final_text = None
-        async for event in runner.run_async(user_id="pipeline", session_id=session.id, new_message=message):
-            if event.is_final_response() and event.content and event.content.parts:
-                final_text = "".join(p.text or "" for p in event.content.parts)
-        if not final_text:
-            raise RuntimeError(f"{prompt_id} no devolvió respuesta")
-        parsed = spec.model_schema.model_validate_json(final_text)
-        return parsed.to_output() if spec.llm_schema else parsed
+        async with tracker:
+            async for event in runner.run_async(user_id="pipeline", session_id=session.id, new_message=message):
+                tracker.observe_adk_event(event)
+                if event.is_final_response() and event.content and event.content.parts:
+                    final_text = "".join(p.text or "" for p in event.content.parts)
+            if not final_text:
+                raise RuntimeError(f"{prompt_id} no devolvió respuesta")
+            parsed = spec.model_schema.model_validate_json(final_text)
+            return parsed.to_output() if spec.llm_schema else parsed
 
 
 class GenAIEmbedder:
@@ -108,14 +166,43 @@ class GenAIEmbedder:
         self._client = client
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        from src.telemetria import get_active_turn, obtener_telemetria
+
+        parent = get_active_turn()
+        tracker = obtener_telemetria().track_turn(
+            channel="pipeline",
+            session_id=parent.session_id if parent else None,
+            user_hash=parent.user_hash if parent else None,
+            space_hash=parent.space_hash if parent else None,
+            model=self.settings.embedding_model,
+            delivery_mode="embedding",
+            trace_id=parent.trace_id if parent else None,
+            span_id=parent.span_id if parent else None,
+        )
         vectors: list[list[float]] = []
-        for i in range(0, len(texts), self.BATCH):
-            response = await self._client.aio.models.embed_content(
-                model=self.settings.embedding_model,
-                contents=texts[i:i + self.BATCH],
-                config=types.EmbedContentConfig(task_type="SEMANTIC_SIMILARITY"),
-            )
-            vectors.extend(list(e.values) for e in response.embeddings)
+        async with tracker:
+            for i in range(0, len(texts), self.BATCH):
+                response = await self._client.aio.models.embed_content(
+                    model=self.settings.embedding_model,
+                    contents=texts[i:i + self.BATCH],
+                    config=types.EmbedContentConfig(task_type="SEMANTIC_SIMILARITY"),
+                )
+                batch_tokens = 0
+                has_stats = False
+                for emb in response.embeddings:
+                    vectors.append(list(emb.values))
+                    stats = getattr(emb, "statistics", None)
+                    token_count = getattr(stats, "token_count", None)
+                    if isinstance(token_count, (int, float)) and not isinstance(token_count, bool):
+                        batch_tokens += max(0, int(token_count))
+                        has_stats = True
+                if has_stats:
+                    tracker.observe_usage(
+                        {"prompt_token_count": batch_tokens, "total_token_count": batch_tokens},
+                        trigger_tools=["embed_content"],
+                    )
         return vectors
 
 

@@ -22,6 +22,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import time
 import uuid
 from collections import Counter
 from enum import Enum
@@ -78,7 +79,7 @@ REJECT_REASON_COL = "Motivo rechazo"
 KEYWORD_COLUMNS = [
     "keyword", "original_keyword", "fuentes", "cluster_id", "intencion", "patron", "search_volume",
     "difficulty", "coverage_status", "existing_url", "gsc_clicks", "gsc_impressions", "gsc_position",
-    "score", "ruta", "url_id", APPROVED_COL, REJECT_REASON_COL,
+    "score", "ruta", "url_id", APPROVED_COL, REJECT_REASON_COL, "forzada", "riesgo",
 ]
 PLAN_COLUMNS = [
     "url_id", "url", "url_propuesta", "coincide_con_propuesta", "keyword_principal", "keywords_secundarias",
@@ -149,6 +150,7 @@ class RunState(BaseModel):
     clusters: list[dict] = []
     patrones: list[dict] = []
     keywords: list[dict] = []  # salida de P1-08/09 con patrón y ruta
+    keywords_descartadas: list[dict] = []  # descartadas en la Etapa A (para poder forzarlas)
     routing_summary: dict[str, int] = {}
     approved_keywords: list[str] = []
     plan: list[dict] = []  # salida de P1-12 con url_id
@@ -201,13 +203,28 @@ class McpSearchConsoleGateway:
 
     ROW_LIMIT = 25_000
 
+    CACHE_TTL_S = 15 * 60  # una conversación consulta el mismo período varias veces seguidas
+    CACHE_MAX = 8
+
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
+        self._cache: dict[tuple[str, str, str], tuple[float, asyncio.Task]] = {}
 
     async def get_rows(self, site_url: str, start_date: str, end_date: str) -> list[dict]:
+        """Filas del período. Se guardan unos minutos en memoria: las consultas seguidas del mismo
+        período (otro filtro, otro orden) y las que llegan a la vez comparten una sola descarga."""
+        key = (site_url, start_date, end_date)
+        now = time.monotonic()
+        cached = self._cache.get(key)
+        if cached is None or now - cached[0] > self.CACHE_TTL_S:
+            for old in sorted(self._cache, key=lambda k: self._cache[k][0])[: max(0, len(self._cache) - self.CACHE_MAX + 1)]:
+                del self._cache[old]
+            cached = self._cache[key] = (now, asyncio.ensure_future(self._get_rows(site_url, start_date, end_date)))
         try:
-            return await self._get_rows(site_url, start_date, end_date)
+            return list(await asyncio.shield(cached[1]))
         except Exception as e:
+            if self._cache.get(key) is cached:
+                del self._cache[key]  # un error no se guarda
             raise SearchConsoleError(site_url, f"{type(e).__name__}: {e}") from e
 
     async def list_sites(self) -> list[dict]:
@@ -526,17 +543,20 @@ class SeoProgrammaticOrchestrator:
         routed = score_and_route_keywords(keywords, state.parameters)
         state.routing_summary = routed["summary"]
         listed: list[dict] = []
+        state.keywords_descartadas = []
         for kw in routed["create_new_url"]:
             if not kw["patron"] or kw["patron_descartado"]:
                 patron = pattern_by_key.get(kw["dedupe_key"])
                 motivo = f"patrón descartado: {patron['motivo']}" if patron else "sin patrón programático"
                 state.descartados.append(["A", "P1-07", "keyword", kw["keyword"], "", motivo])
+                state.keywords_descartadas.append({**kw, "motivo_descarte": motivo})
                 continue
             listed.append({**kw, "ruta": "create_new_url", APPROVED_COL: ""})
         for kw in routed["optimize_existing"]:
             listed.append({**kw, "ruta": "optimize_existing", APPROVED_COL: "flujo 2"})
         for kw in routed["below_threshold"]:
             state.descartados.append(["A", "P1-09", "keyword", kw["keyword"], "", kw["route_reason"]])
+            state.keywords_descartadas.append({**kw, "motivo_descarte": kw["route_reason"]})
         state.keywords = listed
 
         await self.sheets.write_tabs(sid, {
@@ -554,6 +574,56 @@ class SeoProgrammaticOrchestrator:
             "intencion": kw.get("intent"),
             "url_id": url_id,
         }
+
+    async def force_keywords(self, spreadsheet_id: str, thread_id: str, keywords: list[str],
+                             motivo: str = "") -> tuple[list[dict], list[str]]:
+        """La persona decide crear páginas para keywords que el análisis mandó a otra ruta.
+
+        Una keyword que ya tiene página (optimizar) o que la Etapa A descartó (sin patrón, patrón
+        descartado, bajo el puntaje mínimo) pasa a `create_new_url` con `forzada=True` y el aviso del
+        riesgo. Si su patrón estaba descartado se reactiva; si no tenía, se crea uno propio.
+
+        Returns:
+            (keywords forzadas con su aviso, keywords que no aparecen en el análisis).
+        """
+        state = await self._require(spreadsheet_id, thread_id, RunStatus.WAITING_KEYWORD_APPROVAL)
+        wanted = {dedupe_key(k): k for k in keywords if str(k).strip()}
+        pattern_by_key = {dedupe_key(k): p for p in state.patrones for k in p["keywords"]}
+        forced: list[dict] = []
+        for key in list(wanted):
+            kw = next((k for k in state.keywords if k["dedupe_key"] == key), None)
+            if kw is None and (kw := next((k for k in state.keywords_descartadas if k["dedupe_key"] == key), None)):
+                state.keywords_descartadas.remove(kw)
+                state.keywords.append(kw)
+                state.descartados = [d for d in state.descartados
+                                     if not (d[0] == "A" and dedupe_key(d[3]) == key)]
+            if kw is None:
+                continue
+            wanted.pop(key)
+            if kw.get("ruta") == "create_new_url" and not kw.get("forzada"):
+                continue  # ya servía para página nueva: no hay nada que forzar
+            riesgo = (f"puede competir con {kw['existing_url']}" if kw.get("existing_url")
+                      else kw.pop("motivo_descarte", None) or "el análisis no la recomendaba")
+            patron = pattern_by_key.get(key)
+            if patron is None:
+                patron = {"nombre": f"forzada: {kw['keyword']}", "variables": [], "dato_diferenciador": "",
+                          "keywords": [kw["keyword"]], "paginas_estimadas": 1, "descartado": False,
+                          "motivo": None}
+                state.patrones.append(patron)
+                pattern_by_key[key] = patron
+            elif patron.get("descartado"):
+                patron.update(descartado=False, motivo=f"reactivado por la persona: {patron.get('motivo')}")
+            kw.update(ruta="create_new_url", patron=patron["nombre"], patron_descartado=False,
+                      forzada=True, riesgo=riesgo, motivo_persona=motivo, **{APPROVED_COL: ""})
+            forced.append({"keyword": kw["keyword"], "riesgo": riesgo})
+        if forced:
+            state.log("forzadas", keywords=[f["keyword"] for f in forced], motivo=motivo)
+            await self.sheets.write_tabs(spreadsheet_id, {
+                TAB_KEYWORDS: _table(KEYWORD_COLUMNS, [self._keyword_row(k) for k in state.keywords]),
+                TAB_DESCARTADOS: [DISCARDED_COLUMNS] + state.descartados,
+            })
+            await self._save(state)
+        return forced, list(wanted.values())
 
     # --------------------------------------------- Etapa B: P1-10 a P1-13 ----
 
@@ -626,23 +696,26 @@ class SeoProgrammaticOrchestrator:
         # P1-12: slugs por fórmula. Si la plataforma fija los hubs (Shopify), el hub lo decide
         # la intención de la keyword principal, no el modelo.
         known_urls = state.existing_urls + state.site_urls
-        url_tree: list[dict] | dict = pr02.model_dump()
-        if not reglas.get("subcarpetas_libres", True):
-            url_tree = nodes_from_pr02(url_tree)
-            for node in url_tree:
-                kw = by_key.get(dedupe_key(node.get("keyword")), {})
+        url_tree = nodes_from_pr02(pr02.model_dump())
+        for node in url_tree:
+            kw = by_key.get(dedupe_key(node.get("keyword")), {})
+            if not reglas.get("subcarpetas_libres", True):
                 node["hub"] = hub_for_intent(reglas, kw.get("intent")) or node["hub"]
+            if kw.get("forzada") and not node.get("variables"):
+                node["pattern"] = None  # forzada sin variables: la URL sale de la keyword, no del patrón del hub
         slugs = generate_and_validate_slugs(url_tree, known_urls,
                                             allowed_hubs=reglas.get("hubs_permitidos"))
         plan = []
         for i, page in enumerate(slugs, start=1):
             fila = match_own_data(page.get("variables") or {}, own_rows)
+            forced = self._is_forced(state, page)
             plan.append({
                 **page,
                 "url_id": f"U{i:03d}",
                 "url": page["url_path"],
                 "patron": page.get("pattern"),
-                "datos_propios": "ok" if fila else "sin_datos_propios",
+                "datos_propios": "ok" if fila else ("forzada" if forced else "sin_datos_propios"),
+                "forzada": forced,
                 APPROVED_COL: "",
             })
         state.plan = plan
@@ -670,6 +743,12 @@ class SeoProgrammaticOrchestrator:
         state = await self._require(spreadsheet_id, thread_id, RunStatus.WAITING_URL_APPROVAL)
         return await self._guarded(state, "C", self._phase_c)
 
+    @staticmethod
+    def _is_forced(state: RunState, page: dict) -> bool:
+        keys = {dedupe_key(k) for k in [page.get("keyword_principal") or page.get("keyword"),
+                                       *(page.get("keywords_secundarias") or [])] if k}
+        return any(k.get("forzada") and k["dedupe_key"] in keys for k in state.keywords)
+
     async def _phase_c(self, state: RunState) -> None:
         sid = state.spreadsheet_id
         sheet_rows = {r.get("url_id"): r for r in await self.sheets.read_tab(sid, TAB_PLAN)}
@@ -694,6 +773,10 @@ class SeoProgrammaticOrchestrator:
                 page["estado"] = "slug_invalido"
                 continue
             fila = match_own_data(page.get("variables") or {}, own_rows)
+            if fila is None and (page.get("forzada") or self._is_forced(state, page)):
+                # La persona decidió crearla igual: se redacta con lo que hay (variables y keyword)
+                fila = {**(page.get("variables") or {}), "keyword": page["keyword_principal"]}
+                page["forzada"] = True
             if fila is None:
                 descartados.append(["C", "P1-14", "url", page["url"], page["url_id"], "sin datos propios para sus variables"])
                 page["estado"] = "sin_datos_propios"
