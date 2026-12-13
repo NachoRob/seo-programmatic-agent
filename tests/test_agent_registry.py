@@ -6,6 +6,7 @@ real de `your-gcp-project` y lista las herramientas de `search-console-readonly`
 
 import base64
 import json
+import pickle
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -13,7 +14,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.config import Settings
-import pickle
 
 from src.integrations.agent_registry import (
     AgentRegistryLoader,

@@ -343,8 +343,9 @@ def score_and_route_keywords(keywords: list[dict], params: dict) -> dict:
         reasons = []
         if kw["score"] < min_score:
             reasons.append(f"score {kw['score']} < {min_score}")
-        if (_volume(kw) or 0.0) < min_volume:
-            reasons.append(f"volumen {_volume(kw) or 0} < {min_volume}")
+        vol = _volume(kw)
+        if (vol or 0.0) < min_volume:
+            reasons.append(f"volumen {vol or 0} < {min_volume}")
         if reasons:
             below.append({**kw, "route": "below_threshold", "route_reason": "; ".join(reasons)})
         else:
@@ -375,7 +376,7 @@ def slugify(text: Any) -> str:
 
 def _host(url: str) -> str | None:
     host = urlparse(url).hostname if "://" in url else None
-    return host[4:] if host and host.startswith("www.") else host
+    return host.removeprefix("www.") if host else None
 
 
 def _normalize_path(url: str) -> str:
@@ -543,11 +544,14 @@ def detect_unsupported_claims(text: str, source_text: str = "") -> list[str]:
     return found
 
 
+_NUMBER_TOKEN = re.compile(r"\d[\d.,]*\d|\d")
+
+
 def unsupported_numbers(text: str, source_text: str) -> list[str]:
     """Cifras del texto cuyos dígitos no aparecen como cifra en la fuente."""
     _, numbers = _source_index(source_text)
     found = []
-    for raw in re.findall(r"\d[\d.,]*\d|\d", str(text)):
+    for raw in _NUMBER_TOKEN.findall(str(text)):
         if re.sub(r"\D", "", raw) not in numbers and raw not in found:
             found.append(raw)
     return found
@@ -606,7 +610,6 @@ def validate_title_and_meta(
 # ----------------------------------------------------------------- P1-18 ----
 
 _ACCENT_CLASSES = {"a": "[aáàäâ]", "e": "[eéèëê]", "i": "[iíìïî]", "o": "[oóòöô]", "u": "[uúùüû]", "n": "[nñ]"}
-_NUMBER_TOKEN = re.compile(r"\d[\d.,]*\d|\d")
 
 
 def _flexible_phrase(value: str) -> str:
@@ -642,8 +645,9 @@ def mask_row_values(text: str, fila: dict) -> str:
             continue
         placeholder = f"[VAR_{_normalize_key_upper(key)}]"
         raw = f"{value:g}" if isinstance(value, float) else str(value)
-        if re.search(r"[A-Za-zÀ-ÿ]", raw) and len(raw.strip()) >= 3:
-            replacements.append((len(raw.strip()), _flexible_phrase(raw.strip()), placeholder))
+        stripped = raw.strip()
+        if re.search(r"[A-Za-zÀ-ÿ]", raw) and len(stripped) >= 3:
+            replacements.append((len(stripped), _flexible_phrase(stripped), placeholder))
         for number in _NUMBER_TOKEN.findall(raw):
             digits = re.sub(r"\D", "", number)
             if digits:
@@ -722,7 +726,7 @@ _NUMERIC_VALUE = re.compile(r"[\d\s.,$%+-]+")
 
 def _source_index(source_text: str) -> tuple[set[str], set[str]]:
     tokens = set(normalize_text(source_text).split())
-    numbers = {re.sub(r"\D", "", n) for n in re.findall(r"\d[\d.,]*\d|\d", source_text)}
+    numbers = {re.sub(r"\D", "", n) for n in _NUMBER_TOKEN.findall(source_text)}
     return tokens, numbers
 
 

@@ -20,6 +20,7 @@ import gzip
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from html.parser import HTMLParser
 from typing import Any, ClassVar
 from urllib.parse import unquote, urljoin, urlparse
@@ -62,7 +63,7 @@ def detect_platform(html: str, headers: dict[str, str] | httpx.Headers) -> str:
         "shopify", "woocommerce", "wordpress", "vtex", "magento", "wix" o
         "desconocida".
     """
-    names = {k.lower(): str(v).lower() for k, v in dict(headers).items()}
+    names = {k.lower(): str(v).lower() for k, v in headers.items()}
     text = (html or "").lower()
     generator = ""
     match = re.search(
@@ -375,8 +376,7 @@ def _fixed_tokens(keyword: str, groups: list[list[str]]) -> set[str]:
     for group in groups:
         if len(group) < 2 or key not in {dedupe_key(k) for k in group}:
             continue
-        common = set.intersection(*(_tokens(k) for k in group))
-        return common
+        return set.intersection(*(_tokens(k) for k in group))
     return set()
 
 
@@ -444,7 +444,7 @@ class SiteReader:
     """
 
     def __init__(
-        self, client: httpx.AsyncClient | None = None, sleep: Any = asyncio.sleep
+        self, client: httpx.AsyncClient | None = None, sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
     ) -> None:
         self._client = client
         self._sleep = sleep

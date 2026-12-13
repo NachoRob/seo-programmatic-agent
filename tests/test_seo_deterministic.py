@@ -415,7 +415,7 @@ def test_validate_internal_links_rejections():
         _link("/seguros-auto", "talleres en convenio"),              # segundo al hub
         _link("/seguros-auto/vina", "viña del mar"),                  # autoenlace
         _link("/otro", "talleres en convenio"),                       # destino no permitido
-        _link("/seguros-auto/conce", "auto", ),                       # anchor de 1 palabra
+        _link("/seguros-auto/conce", "auto"),                       # anchor de 1 palabra
         _link("/seguros-auto/conce", "cotiza tu seguro"),             # anchor usado + fuera del párrafo
         _link("/seguros-auto/conce", "seguro de auto", para="otro"),  # párrafo no literal + anchor repetido
     ]

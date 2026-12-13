@@ -29,7 +29,7 @@ from enum import Enum
 from typing import Any, Callable, Protocol
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from src.agent.content_pipeline import (
     ContentPipeline,
@@ -89,7 +89,7 @@ DISCARDED_COLUMNS = ["etapa", "paso", "tipo", "elemento", "url_id", "motivo"]
 MAX_CELL = 49_000  # límite de Sheets: 50.000 caracteres por celda
 SHEET_RANGE = "A1:AZ20000"
 
-_TRUE = {"true", "verdadero", "si", "sí", "x", "1", "ok", "aprobado", "aprobada"}
+_TRUE = {"true", "verdadero", "si", "x", "1", "ok", "aprobado", "aprobada"}
 _FALSE = {"false", "falso", "no", "0", "rechazado", "rechazada"}
 
 # Alias de columnas de la pestaña Semillas (normalizadas) -> clave interna
@@ -268,7 +268,7 @@ def is_approved(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
     text = normalize_text(value)
-    if text in _TRUE or str(value).strip().lower() in _TRUE:
+    if text in _TRUE:
         return True
     if text in _FALSE:
         return False
@@ -298,7 +298,7 @@ def site_from_brief(brief: dict) -> tuple[str, str]:
     if "://" not in raw:
         raw = f"https://{raw.strip('/')}/"
     host = urlparse(raw).hostname or ""
-    return raw, host[4:] if host.startswith("www.") else host
+    return raw, host.removeprefix("www.")
 
 
 def _seed_row(row: dict) -> dict:

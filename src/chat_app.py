@@ -88,7 +88,6 @@ class ChatRequest:
     is_card_click: bool = False
     params: dict[str, str] = field(default_factory=dict)
     addon: bool = False  # evento de app de Chat construida como complemento de Workspace
-    endpoint_url: str | None = None
     event_time: dt.datetime | None = None  # cuándo lo envió Chat (el plazo de 30 s corre desde ahí)
 
     @property
@@ -262,6 +261,7 @@ def verify_chat_token(authorization: str | None, audiences: str | list[str]) -> 
         raise HTTPException(status_code=401, detail="Falta el token de Google Chat")
     token = authorization.split(" ", 1)[1]
     request = google_requests.Request()
+    project_numbers = {a for a in audiences if a.isdigit()}
     errors = []
     for audience in audiences:
         try:
@@ -276,7 +276,6 @@ def verify_chat_token(authorization: str | None, audiences: str | list[str]) -> 
                 claims = id_token.verify_oauth2_token(token, request, audience=audience)
                 email = claims.get("email", "")
                 addon = ADDON_ISSUER_RE.match(email)
-                project_numbers = {a for a in audiences if a.isdigit()}
                 if claims.get("email_verified", False) and (
                     email == CHAT_ISSUER or (addon and addon.group(1) in project_numbers)
                 ):
@@ -388,10 +387,8 @@ class ChatBot:
         except Exception:  # noqa: BLE001
             logger.exception("No pude publicar en Google Chat")
 
-    async def handle(self, event: dict, background: BackgroundTasks, endpoint_url: str | None = None,
-                     trace_header: str | None = None) -> dict:
+    async def handle(self, event: dict, background: BackgroundTasks, trace_header: str | None = None) -> dict:
         req = parse_chat_event(event)
-        req.endpoint_url = endpoint_url
         telemetry = self._get_telemetry()
         trace_id, span_id = parse_cloud_trace_context(trace_header)
         if req.command == "ignore":
@@ -523,12 +520,9 @@ def create_app(
         if settings.chat_audience:
             verify_chat_token(request.headers.get("authorization"), settings.chat_audience)
         event = await request.json()
-        # URL pública del endpoint (los botones de complementos de Workspace la necesitan)
-        endpoint_url = f"https://{request.headers.get('host', '')}{request.url.path}"
         return await bot.handle(
             event,
             background,
-            endpoint_url,
             trace_header=request.headers.get("x-cloud-trace-context"),
         )
 

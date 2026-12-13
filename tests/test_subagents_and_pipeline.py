@@ -217,7 +217,7 @@ def test_schema_constraints():
     with pytest.raises(ValidationError):
         TitleMetaOutput(variantes=[TitleMetaVariant(title="a", meta_description="b")] * 2)
     with pytest.raises(ValidationError):
-        make_content("x").model_copy(update={"faq": []}).model_validate(
+        PR03Output.model_validate(
             {**make_content("x").model_dump(), "faq": [{"pregunta": "p", "respuesta": "r"}] * 5})
 
 
@@ -487,6 +487,7 @@ def test_intent_schema_rejects_values_outside_closed_list():
 
 @pytest.mark.live
 async def test_live_pipeline_single_row():
+    from src.agent.orchestrator import localization_from_brief
     from src.agent.subagents import AdkStructuredLLM, GenAIEmbedder
 
     settings = Settings()
@@ -499,7 +500,6 @@ async def test_live_pipeline_single_row():
         subtemas=["coberturas", "talleres", "precio"],
         tipo_schema_sugerido="Service",
     )
-    from src.agent.orchestrator import localization_from_brief
 
     context = {"localizacion": localization_from_brief({}, settings).model_dump(), "memoria_cliente": []}
     p = ContentPipeline(AdkStructuredLLM(settings), GenAIEmbedder(settings), PipelineParams(max_retries=1),

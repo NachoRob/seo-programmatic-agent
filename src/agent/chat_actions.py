@@ -153,7 +153,7 @@ def parse_table(text: str) -> list[dict]:
         rows = [_split(line) for line in lines]
     else:
         rows = [[c.strip() for c in r] for r in csv.reader(io.StringIO("\n".join(lines)))]
-    header = [h for h in rows[0]]
+    header = rows[0]
     return [{h: _number(r[i]) if i < len(r) else "" for i, h in enumerate(header) if h}
             for r in rows[1:] if any(c.strip() for c in r)]
 
@@ -539,7 +539,7 @@ class SeoChatActions:
             for row in rows:
                 key = normalize_text(row[0]).replace(" ", "_") if row else ""
                 if key in values:
-                    row[1:2] = [values[key]] if len(row) > 1 else [values[key]]
+                    row[1:2] = [values[key]]
                     seen.add(key)
             rows += [[k, v] for k, v in values.items() if k not in seen]
             await sheets.write_tabs(sheet_id, {self.settings.brief_tab: rows})
@@ -951,6 +951,9 @@ class SeoChatActions:
                                on_start: Callable[[], Awaitable[None]] | None = None,
                                force: bool = False) -> dict[str, Any]:
         """Registra qué URLs van y corre la Etapa C (rehace C si ya existía)."""
+        def _upper(v: Any) -> str:
+            return str(v or "").strip().upper()
+
         try:
             state = await self.orch.rewind(sheet_id, thread_id, RunStatus.WAITING_URL_APPROVAL)
             available = [{"id": p["url_id"], "url": _path(p["url"]), "keyword": p.get("keyword_principal")}
@@ -973,9 +976,8 @@ class SeoChatActions:
                     if page["url_id"] in chosen:
                         page["forzada"] = True
                 await self.orch._save(state)
-            upper = lambda v: str(v or "").strip().upper()  # noqa: E731
             approved, _ = await self._write_decisions(
-                sheet_id, TAB_PLAN, "url_id", approve_ids, reject_ids, reason or "rechazada en el chat", norm=upper,
+                sheet_id, TAB_PLAN, "url_id", approve_ids, reject_ids, reason or "rechazada en el chat", norm=_upper,
             )
             if not approved:
                 return {"ok": False, "error": "No quedó ninguna URL aprobada.", "no_encontradas": unknown,
@@ -1014,7 +1016,7 @@ class SeoChatActions:
     async def keywords_status(self, sheet_id: str, thread_id: str) -> dict[str, Any]:
         """Último análisis de keywords guardado (sin volver a correrlo)."""
         state = await self._state(sheet_id, thread_id)
-        if state is None or not state.keywords and state.status == RunStatus.NEW:
+        if state is None or (not state.keywords and state.status == RunStatus.NEW):
             return {"ok": False, "error": "Todavía no hay un análisis de keywords en esta conversación."}
         return {"ok": True, "paso_actual": self._step(state), **self.keyword_report(state),
                 **({"plan": self.plan_report(state)} if state.plan else {})}

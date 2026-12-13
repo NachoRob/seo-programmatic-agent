@@ -13,7 +13,6 @@ import unicodedata
 from functools import lru_cache
 from typing import Any
 
-import google.auth
 from fastmcp import FastMCP
 from google.adk.tools import FunctionTool
 from googleapiclient.discovery import build

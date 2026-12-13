@@ -156,9 +156,6 @@ class ContentPipeline:
 
     # ------------------------------------------- redacción + title/meta + juez ----
 
-    def _localizacion(self) -> dict | None:
-        return self.context.get("localizacion")
-
     async def _attempt(self, state: _RowState, attempt: int) -> tuple[PR03Output, dict, PR04Output]:
         job = state.job
         payload: dict[str, Any] = {
@@ -181,7 +178,7 @@ class ContentPipeline:
             "fila": job.fila,
             "keyword": job.keyword,
             "subtemas": job.subtemas,
-            "localizacion": self._localizacion(),
+            "localizacion": self.context.get("localizacion"),
         })
         return content, title_meta, judgment
 
@@ -239,8 +236,8 @@ class ContentPipeline:
             else:
                 signatures = masked
 
-            for (state, content, title_meta, judgment), vector in zip(candidates, signatures):
-                similarity, similar_to = self._max_similarity(state.job.hub, vector)
+            for (state, content, title_meta, judgment), signature in zip(candidates, signatures):
+                similarity, similar_to = self._max_similarity(state.job.hub, signature)
                 voseo = detect_voseo(content.as_text())
                 score_ok = judgment.score >= self.params.min_judge_score
                 similarity_ok = similarity < self.params.similarity_threshold
@@ -265,7 +262,7 @@ class ContentPipeline:
 
                 if not reasons:
                     result.status = "aprobada"
-                    self._approved.setdefault(state.job.hub, []).append((state.job.url, vector))
+                    self._approved.setdefault(state.job.hub, []).append((state.job.url, signature))
                 elif attempt <= self.params.max_retries:
                     state.feedback = self._feedback(judgment, similarity_ok, similarity, similar_to, voseo, title_meta)
                     next_pending.append(state)
@@ -367,7 +364,7 @@ class ContentPipeline:
             "hermanas": [{"url": s.url, "keyword": s.keyword} for s in siblings],
             "urls_existentes": existing,
             "anchors_usados": list(self.anchors_usados),
-            "localizacion": self._localizacion(),
+            "localizacion": self.context.get("localizacion"),
         })
 
     def _check_links(self, state: _RowState, output: Any) -> dict:

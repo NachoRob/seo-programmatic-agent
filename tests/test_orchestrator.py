@@ -221,7 +221,7 @@ class FlowLLM:
     def _pr_06(self, payload):
         intro = payload["contenido"].split("\n\n")[1]
         return PR06Output(enlaces=[EnlacePropuesto(
-            destino=payload["hub"], parrafo_literal=intro, anchor=f"seguro de auto", justificacion="hub",
+            destino=payload["hub"], parrafo_literal=intro, anchor="seguro de auto", justificacion="hub",
         )], sin_lugar=[h["url"] for h in payload["hermanas"]])
 
 
@@ -466,7 +466,7 @@ LIVE_INPUTS = {
 }
 
 
-def _approve_first(sheet_id, tab, key_col, n, filter_fn):
+def _approve_first(sheet_id, tab, n, filter_fn):
     from src.tools.sheets_tool import batch_write_sheet_tabs, read_sheet_tab
 
     rows = read_sheet_tab(sheet_id, tab, "A1:AZ2000")
@@ -504,12 +504,12 @@ async def test_live_full_cycle_against_real_sheet(live_sheet_id, tmp_path):
     state = await o.run_phase_1_and_2(live_sheet_id, thread)
     assert state.status == RunStatus.WAITING_KEYWORD_APPROVAL
     print(f"\nEtapa A: {state.routing_summary} | patrones: {[p['nombre'] for p in state.patrones]}")
-    assert _approve_first(live_sheet_id, "Keywords", "keyword", 2, lambda r: r.get("ruta") == "create_new_url") >= 1
+    assert _approve_first(live_sheet_id, "Keywords", 2, lambda r: r.get("ruta") == "create_new_url") >= 1
 
     state = await o.run_phase_3(live_sheet_id, thread)
     assert state.status == RunStatus.WAITING_URL_APPROVAL
     print(f"Etapa B: {[p['url'] for p in state.plan]}")
-    assert _approve_first(live_sheet_id, "Plan de URLs", "url_id", 2,
+    assert _approve_first(live_sheet_id, "Plan de URLs", 2,
                           lambda r: r.get("slug_valid") is True and r.get("datos_propios") == "ok") >= 1
 
     state = await o.run_phase_4_to_7(live_sheet_id, thread)

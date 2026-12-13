@@ -18,7 +18,17 @@ from src.agent.service import (
     normalize_domain,
     parse_sheet_id,
 )
-from src.chat_app import BUSY_TEXT, ERROR_TEXT, WELCOME_TEXT, WORKING_TEXT, create_app, parse_chat_event
+from src.chat_app import (
+    BUSY_TEXT,
+    ERROR_TEXT,
+    WELCOME_TEXT,
+    WORKING_TEXT,
+    ChatBot,
+    ChatRequest,
+    create_app,
+    parse_chat_event,
+    parse_event_time,
+)
 from src.config import Settings
 from tests.test_orchestrator import FakeEmbedder, FakeGSC, FakeSheets, FlowLLM
 
@@ -447,8 +457,6 @@ def test_health():
 
 
 # ------------------------------------------- plazo de 30 s desde el evento ----
-
-from src.chat_app import ChatBot, ChatRequest, parse_event_time  # noqa: E402
 
 NOW = dt.datetime(2026, 10, 27, 14, 10, 0, tzinfo=dt.UTC)
 

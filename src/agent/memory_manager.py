@@ -292,7 +292,8 @@ class FirestoreRunLock:
         except exceptions.AlreadyExists:
             pass
         snapshot = await doc.get()
-        if snapshot.exists and snapshot.to_dict().get("expires_at") and snapshot.to_dict()["expires_at"] > now:
+        expires_at = snapshot.to_dict().get("expires_at") if snapshot.exists else None
+        if expires_at and expires_at > now:
             return False
         try:
             option = self.client.write_option(last_update_time=snapshot.update_time) if snapshot.exists else None

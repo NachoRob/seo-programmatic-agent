@@ -17,15 +17,16 @@ from urllib.parse import urlparse
 
 from src.agent.orchestrator import (
     APPROVED_COL,
-    SearchConsoleError,
     REJECT_REASON_COL,
     TAB_KEYWORDS,
     TAB_PLAN,
     InvalidRunState,
     RunState,
     RunStatus,
+    SearchConsoleError,
     SeoProgrammaticOrchestrator,
     is_approved,
+    site_from_brief,
 )
 from src.config import Settings, default_parameter_rows, get_settings
 
@@ -53,10 +54,6 @@ _SHEET_ID = re.compile(r"/spreadsheets/d/([A-Za-z0-9_-]+)")
 _BARE_ID = re.compile(r"^[A-Za-z0-9_-]{25,}$")
 
 
-class SheetAccessError(RuntimeError):
-    """La service account del agente no tiene acceso a la Sheet."""
-
-
 def parse_sheet_id(value: str) -> str:
     """ID de la Sheet desde una URL de Google Sheets o un ID suelto."""
     value = (value or "").strip()
@@ -74,7 +71,7 @@ def sheet_url(sheet_id: str) -> str:
 def normalize_domain(domain: str) -> str:
     domain = domain.strip().lower()
     host = urlparse(domain if "://" in domain else f"https://{domain}").hostname or domain
-    return host[4:] if host.startswith("www.") else host
+    return host.removeprefix("www.")
 
 
 def is_sheet_permission_error(exc: BaseException) -> bool:
@@ -89,13 +86,6 @@ def is_sheet_permission_error(exc: BaseException) -> bool:
             return True
         current = current.__cause__ or current.__context__
     return False
-
-
-def access_message(settings: Settings) -> str:
-    return (
-        "No tengo acceso a la Sheet. Compártela como Editor con "
-        f"{settings.service_account} (botón Compartir de la Sheet) y vuelve a intentarlo."
-    )
 
 
 def explain_error(exc: BaseException, settings: Settings) -> dict[str, Any]:
@@ -287,8 +277,6 @@ class SeoRunService:
 
     async def preflight(self, sheet: str) -> dict[str, Any] | None:
         """Revisa que la Sheet tenga lo mínimo para la Etapa A. None si está todo bien."""
-        from src.agent.orchestrator import site_from_brief
-
         sheet_id = parse_sheet_id(sheet)
         sheets = self.orchestrator.sheets
         settings = self.orchestrator.settings
